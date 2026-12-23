@@ -15,10 +15,16 @@ on:
         description: "Branch source kernel"
         required: true
         default: "android12-5.10"
-      MODULES:
-        description: "all atau nama folder di Driver.ko dipisah koma (mis. lcd-linux)"
+      ENABLE_KO_LCD_LINUX:
+        description: "Build Driver.ko/lcd-linux"
         required: true
-        default: "lcd-linux"
+        type: boolean
+        default: true
+      ENABLE_KO_ALL:
+        description: "Build semua subfolder lain di Driver.ko"
+        required: true
+        type: boolean
+        default: false
 
 jobs:
   ko:
@@ -26,47 +32,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Cek dan cetak isi Driver.ko
-        id: discover
+      - name: Cek isi Driver.ko
         run: |
           set -euo pipefail
-          if [ ! -d "Driver.ko" ]; then
-            echo "Folder Driver.ko tidak ditemukan" >&2
-            exit 1
-          fi
-
-          mapfile -t available < <(find Driver.ko -mindepth 1 -maxdepth 1 -type d | sort)
-          echo "Daftar modul di Driver.ko:"
-          printf '  - %s\n' "${available[@]}"
-
-          selected=()
-          if [ "${{ inputs.MODULES }}" = "all" ]; then
-            selected=("${available[@]}")
-          else
-            IFS=',' read -ra raw <<<"${{ inputs.MODULES }}"
-            for item in "${raw[@]}"; do
-              name="$(echo "$item" | xargs)"
-              [ -z "$name" ] && continue
-              dir="Driver.ko/$name"
-              if [ -d "$dir" ]; then
-                selected+=("$dir")
-              else
-                echo "Modul tidak ditemukan: $dir" >&2
-                exit 1
-              fi
-            done
-          fi
-
           {
-            echo "### Driver.ko Modules"
-            echo "- Mode input: \`${{ inputs.MODULES }}\`"
-            echo "- Terpilih (${#selected[@]}):"
-            for d in "${selected[@]}"; do
-              echo "  - \`$d\`"
-            done
+            echo "### Driver.ko"
+            if [ -d "Driver.ko" ]; then
+              find Driver.ko -mindepth 1 -maxdepth 1 -type d | sort | sed 's/^/- `/' | sed 's/$/`/'
+            else
+              echo "- Folder \`Driver.ko\` tidak ditemukan"
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
-
-          printf '%s\n' "${selected[@]}" > /tmp/selected_modules.txt
 
       - name: Siapkan runner
         run: |
@@ -122,13 +98,16 @@ jobs:
           make O=out -j"$(nproc)" Image modules
 
           mkdir -p "$GITHUB_WORKSPACE/out-ko"
-          while IFS= read -r mod_dir; do
-            [ -z "$mod_dir" ] && continue
-            echo "=== Building $mod_dir ==="
-            make O=out M="$GITHUB_WORKSPACE/$mod_dir" modules
-            find "$GITHUB_WORKSPACE/$mod_dir" -maxdepth 1 -name '*.ko' -exec cp -v {} "$GITHUB_WORKSPACE/out-ko/" \;
-          done < /tmp/selected_modules.txt
-
+          if [ "${{ inputs.ENABLE_KO_ALL }}" = "true" ]; then
+            for d in "$GITHUB_WORKSPACE/Driver.ko"/*/; do
+              [ -f "$d/Makefile" ] || continue
+              make O=out M="$d" modules
+              find "$d" -maxdepth 1 -name '*.ko' -exec cp -v {} "$GITHUB_WORKSPACE/out-ko/" \;
+            done
+          elif [ "${{ inputs.ENABLE_KO_LCD_LINUX }}" = "true" ]; then
+            make O=out M="$GITHUB_WORKSPACE/Driver.ko/lcd-linux" modules
+            find "$GITHUB_WORKSPACE/Driver.ko/lcd-linux" -maxdepth 1 -name '*.ko' -exec cp -v {} "$GITHUB_WORKSPACE/out-ko/" \;
+          fi
           ls -lh "$GITHUB_WORKSPACE/out-ko/"
 
       - uses: actions/upload-artifact@v4
