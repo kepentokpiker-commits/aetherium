@@ -7,6 +7,14 @@ on:
         description: "Sama dengan kernel terpasang"
         required: true
         default: "kamiwarga-v.0.2"
+      KERNEL_REPO:
+        description: "URL repo source kernel"
+        required: true
+        default: "https://github.com/OWNER/REPO_KERNEL.git"
+      KERNEL_BRANCH:
+        description: "Branch source kernel"
+        required: true
+        default: "android12-5.10"
 
 jobs:
   ko:
@@ -29,7 +37,7 @@ jobs:
 
       - name: Clone kernel dan toolchain
         run: |
-          git clone --depth=1 -b android12-5.10 https://github.com/kaminarich/GKI-Kernel.git kernel
+          git clone --depth=1 -b "${{ inputs.KERNEL_BRANCH }}" "${{ inputs.KERNEL_REPO }}" kernel
           git clone --depth=1 https://github.com/Neutron-Toolchains/antman toolchain
           cd toolchain && ./antman -S
 
