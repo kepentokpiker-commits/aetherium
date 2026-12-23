@@ -10,17 +10,63 @@ on:
       KERNEL_REPO:
         description: "URL repo source kernel"
         required: true
-        default: "https://github.com/OWNER/REPO_KERNEL.git"
+        default: "https://github.com/kaminarich/GKI-Kernel.git"
       KERNEL_BRANCH:
         description: "Branch source kernel"
         required: true
         default: "android12-5.10"
+      MODULES:
+        description: "all atau nama folder di Driver.ko dipisah koma (mis. lcd-linux)"
+        required: true
+        default: "lcd-linux"
 
 jobs:
   ko:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Cek dan cetak isi Driver.ko
+        id: discover
+        run: |
+          set -euo pipefail
+          if [ ! -d "Driver.ko" ]; then
+            echo "Folder Driver.ko tidak ditemukan" >&2
+            exit 1
+          fi
+
+          mapfile -t available < <(find Driver.ko -mindepth 1 -maxdepth 1 -type d | sort)
+          echo "Daftar modul di Driver.ko:"
+          printf '  - %s\n' "${available[@]}"
+
+          selected=()
+          if [ "${{ inputs.MODULES }}" = "all" ]; then
+            selected=("${available[@]}")
+          else
+            IFS=',' read -ra raw <<<"${{ inputs.MODULES }}"
+            for item in "${raw[@]}"; do
+              name="$(echo "$item" | xargs)"
+              [ -z "$name" ] && continue
+              dir="Driver.ko/$name"
+              if [ -d "$dir" ]; then
+                selected+=("$dir")
+              else
+                echo "Modul tidak ditemukan: $dir" >&2
+                exit 1
+              fi
+            done
+          fi
+
+          {
+            echo "### Driver.ko Modules"
+            echo "- Mode input: \`${{ inputs.MODULES }}\`"
+            echo "- Terpilih (${#selected[@]}):"
+            for d in "${selected[@]}"; do
+              echo "  - \`$d\`"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          printf '%s\n' "${selected[@]}" > /tmp/selected_modules.txt
 
       - name: Siapkan runner
         run: |
@@ -64,72 +110,9 @@ jobs:
           done
           bash "$GITHUB_WORKSPACE/scripts/fix-susfs-statfs.sh"
 
-      - name: Buat source modul
-        run: |
-          mkdir -p lcd-mod
-          echo 'obj-m += lcd-bl-bridge.o' > lcd-mod/Makefile
-          cat > lcd-mod/lcd-bl-bridge.c <<'EOF'
-          #include <linux/module.h>
-          #include <linux/backlight.h>
-          #include <linux/leds.h>
-          #include <linux/err.h>
-
-          extern struct rw_semaphore leds_list_lock;
-          extern struct list_head leds_list;
-
-          static struct led_classdev *led;
-          static struct backlight_device *bl;
-
-          static int bridge_update(struct backlight_device *b)
-          {
-              led_set_brightness(led, b->props.brightness);
-              return 0;
-          }
-
-          static int bridge_get(struct backlight_device *b)
-          {
-              return led->brightness;
-          }
-
-          static const struct backlight_ops bridge_ops = {
-              .update_status = bridge_update,
-              .get_brightness = bridge_get,
-          };
-
-          static int __init bridge_init(void)
-          {
-              struct backlight_properties props = { .type = BACKLIGHT_PLATFORM };
-              struct led_classdev *it;
-
-              down_read(&leds_list_lock);
-              list_for_each_entry(it, &leds_list, node) {
-                  if (!strcmp(it->name, "lcd-backlight")) {
-                      led = it;
-                      break;
-                  }
-              }
-              up_read(&leds_list_lock);
-              if (!led)
-                  return -ENODEV;
-
-              props.max_brightness = led->max_brightness;
-              props.brightness = led->brightness;
-              bl = backlight_device_register("lcd-bridge", NULL, NULL, &bridge_ops, &props);
-              return PTR_ERR_OR_ZERO(bl);
-          }
-
-          static void __exit bridge_exit(void)
-          {
-              backlight_device_unregister(bl);
-          }
-
-          module_init(bridge_init);
-          module_exit(bridge_exit);
-          MODULE_LICENSE("GPL");
-          EOF
-
       - name: Build
         run: |
+          set -euo pipefail
           export PATH="$GITHUB_WORKSPACE/toolchain/bin:$PATH"
           export ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu-
           cd kernel
@@ -137,9 +120,18 @@ jobs:
           scripts/config --file out/.config -e LTO_CLANG -e LTO_CLANG_THIN -d LTO_NONE -d LTO_CLANG_FULL
           make O=out olddefconfig
           make O=out -j"$(nproc)" Image modules
-          make O=out M="$GITHUB_WORKSPACE/lcd-mod" modules
+
+          mkdir -p "$GITHUB_WORKSPACE/out-ko"
+          while IFS= read -r mod_dir; do
+            [ -z "$mod_dir" ] && continue
+            echo "=== Building $mod_dir ==="
+            make O=out M="$GITHUB_WORKSPACE/$mod_dir" modules
+            find "$GITHUB_WORKSPACE/$mod_dir" -maxdepth 1 -name '*.ko' -exec cp -v {} "$GITHUB_WORKSPACE/out-ko/" \;
+          done < /tmp/selected_modules.txt
+
+          ls -lh "$GITHUB_WORKSPACE/out-ko/"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: lcd-bl-bridge
-          path: lcd-mod/lcd-bl-bridge.ko
+          name: kernel-ko-modules
+          path: out-ko/*.ko
