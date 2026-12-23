@@ -1,0 +1,137 @@
+name: LCD KO
+
+on:
+  workflow_dispatch:
+    inputs:
+      KERNEL_NAME:
+        description: "Sama dengan kernel terpasang"
+        required: true
+        default: "kamiwarga-v.0.2"
+
+jobs:
+  ko:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Siapkan runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bc bison build-essential curl flex git libelf-dev libssl-dev lz4 python3 python-is-python3 rsync zip unzip zstd
+          sudo swapoff -a || true
+          sudo fallocate -l 8G /mnt/swapfile
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile
+          sudo swapon /mnt/swapfile
+          git config --global user.email "builder@github.actions"
+          git config --global user.name "Kernel Builder"
+
+      - name: Clone kernel dan toolchain
+        run: |
+          git clone --depth=1 -b android12-5.10 https://github.com/kaminarich/GKI-Kernel.git kernel
+          git clone --depth=1 https://github.com/Neutron-Toolchains/antman toolchain
+          cd toolchain && ./antman -S
+
+      - name: Patch KernelSU-Next dan SuSFS
+        run: |
+          cd kernel
+          D=arch/arm64/configs/gki_defconfig
+          sed -i '/^CONFIG_LOCALVERSION=/d;/^CONFIG_LOCALVERSION_AUTO=/d' $D
+          echo "CONFIG_LOCALVERSION=\"-${{ inputs.KERNEL_NAME }}\"" >> $D
+          echo "CONFIG_LOCALVERSION_AUTO=n" >> $D
+
+          curl -LSs https://raw.githubusercontent.com/pershoot/KernelSU-Next/dev-susfs/kernel/setup.sh | bash -s dev-susfs
+          printf '%s\n' CONFIG_KSU=y CONFIG_KSU_MANUAL_SU=n CONFIG_KSU_KPROBE_HOOKS=y CONFIG_OVERLAY_FS=y CONFIG_KPROBES=y CONFIG_HAVE_KPROBES=y CONFIG_KPROBE_EVENTS=y CONFIG_TMPFS_XATTR=y CONFIG_TMPFS_POSIX_ACL=y >> $D
+
+          git clone --depth=1 -b gki-android12-5.10 https://gitlab.com/simonpunk/susfs4ksu.git sus
+          cp -r sus/kernel_patches/fs sus/kernel_patches/include .
+          cp sus/kernel_patches/50_add_susfs_in_gki-android12-5.10.patch .
+          rm -rf sus/.git
+          patch -p1 < 50_add_susfs_in_gki-android12-5.10.patch || true
+          if find . -name '*.rej' | grep -q .; then exit 1; fi
+          sed -i 's/set_nameidata(nd, old_dfd, fake_filename, NULL)/set_nameidata(nd, old_dfd, fake_filename)/g' fs/namei.c
+          for c in "" _SUS_PATH _SUS_MOUNT _AUTO_ADD_SUS_KSU_DEFAULT_MOUNT _AUTO_ADD_SUS_BIND_MOUNT _SUS_KSTAT _SUS_OVERLAYFS _TRY_UMOUNT _SPOOF_UNAME _ENABLE_LOG; do
+            echo "CONFIG_KSU_SUSFS$c=y" >> $D
+          done
+          bash "$GITHUB_WORKSPACE/scripts/fix-susfs-statfs.sh"
+
+      - name: Buat source modul
+        run: |
+          mkdir -p lcd-mod
+          echo 'obj-m += lcd-bl-bridge.o' > lcd-mod/Makefile
+          cat > lcd-mod/lcd-bl-bridge.c <<'EOF'
+          #include <linux/module.h>
+          #include <linux/backlight.h>
+          #include <linux/leds.h>
+          #include <linux/err.h>
+
+          extern struct rw_semaphore leds_list_lock;
+          extern struct list_head leds_list;
+
+          static struct led_classdev *led;
+          static struct backlight_device *bl;
+
+          static int bridge_update(struct backlight_device *b)
+          {
+              led_set_brightness(led, b->props.brightness);
+              return 0;
+          }
+
+          static int bridge_get(struct backlight_device *b)
+          {
+              return led->brightness;
+          }
+
+          static const struct backlight_ops bridge_ops = {
+              .update_status = bridge_update,
+              .get_brightness = bridge_get,
+          };
+
+          static int __init bridge_init(void)
+          {
+              struct backlight_properties props = { .type = BACKLIGHT_PLATFORM };
+              struct led_classdev *it;
+
+              down_read(&leds_list_lock);
+              list_for_each_entry(it, &leds_list, node) {
+                  if (!strcmp(it->name, "lcd-backlight")) {
+                      led = it;
+                      break;
+                  }
+              }
+              up_read(&leds_list_lock);
+              if (!led)
+                  return -ENODEV;
+
+              props.max_brightness = led->max_brightness;
+              props.brightness = led->brightness;
+              bl = backlight_device_register("lcd-bridge", NULL, NULL, &bridge_ops, &props);
+              return PTR_ERR_OR_ZERO(bl);
+          }
+
+          static void __exit bridge_exit(void)
+          {
+              backlight_device_unregister(bl);
+          }
+
+          module_init(bridge_init);
+          module_exit(bridge_exit);
+          MODULE_LICENSE("GPL");
+          EOF
+
+      - name: Build
+        run: |
+          export PATH="$GITHUB_WORKSPACE/toolchain/bin:$PATH"
+          export ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu-
+          cd kernel
+          make O=out gki_defconfig
+          scripts/config --file out/.config -e LTO_CLANG -e LTO_CLANG_THIN -d LTO_NONE -d LTO_CLANG_FULL
+          make O=out olddefconfig
+          make O=out -j"$(nproc)" Image modules
+          make O=out M="$GITHUB_WORKSPACE/lcd-mod" modules
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lcd-bl-bridge
+          path: lcd-mod/lcd-bl-bridge.ko
